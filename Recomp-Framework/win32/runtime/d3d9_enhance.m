@@ -86,6 +86,8 @@
 // The game's vertex shaders give no position of the last frame, so an object that moves by itself (a character, a
 // door) gets the motion of the static world behind it at that pixel; MetalFX then finds that the history color does not
 // agree and uses less history for those pixels. The kernel also copies the depth to R32Float for MetalFX.
+// The MTSR settings use the same motion vectors and depth copy, the same scene sizes and the same output copy; MTSR
+// (d3d9_mtsr.mm) takes the place of the MetalFX scaler, and the sub-pixel offsets come from MTSR's own sequence.
 //
 // Global illumination: screen-space ray tracing of one bounce of the scene's light, written for this renderer (the
 // method of screen-space ray-traced global illumination, as in the RTGI shader of ReShade; no code of that shader is
@@ -162,6 +164,7 @@
 // light that a shadow could remove.
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#include "d3d9_mtsr.h"
 #include "rt32.h"
 #include "rt_enh.h"
 #include "d3d9_nrd.h"
@@ -853,6 +856,7 @@ static struct {
     id<MTLDepthStencilState> dup_dss;
     id<MTLTexture> dup_sview, dup_sview_src;
     id<MTLTexture> taa_mv, taa_dz, taa_out;
+    id<MTLTexture> tsr_mv, tsr_dz, tsr_out;   // the motion, the depth copy and the output of MTSR
     int logged_taa, logged_taa_ms;
     int logged_gi, logged_ao, logged_sss, logged_cam, logged_ms, logged_bloom, logged_bloom_ms;
 } E;
@@ -1369,8 +1373,48 @@ static void taa_setup(NSUInteger w, NSUInteger h, NSUInteger ow, NSUInteger oh, 
     rt_log("[d3d9] MetalFX temporal %s %lux%lu to %lux%lu (scale %.2f), format %lu", ow == w && oh == h ? "anti-aliasing" : "upscaling",
            (unsigned long)w, (unsigned long)h, (unsigned long)ow, (unsigned long)oh, scale, (unsigned long)fmt);
 }
+// the motion vectors (mv) and the R32Float depth copy (dz) of the scene of w x h pixels (taa_motion)
+static void taa_motion_pass(id<MTLCommandBuffer> cb, id<MTLTexture> depth, id<MTLTexture> mv, id<MTLTexture> dz,
+                            const float *reproj, float jx, float jy, NSUInteger w, NSUInteger h) {
+    TC k; memset(&k, 0, sizeof k);
+    if (reproj) { memcpy(k.r, reproj, sizeof k.r); k.valid = 1; }
+    k.size[0] = (float)w; k.size[1] = (float)h;
+    k.jclip[0] = 2.0f * jx / (float)w; k.jclip[1] = -2.0f * jy / (float)h;
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    ce.label = @"Anti-aliasing motion";
+    [ce setComputePipelineState:E.taa_motion];
+    [ce setTexture:depth atIndex:0]; [ce setTexture:mv atIndex:1]; [ce setTexture:dz atIndex:2];
+    [ce setBytes:&k length:sizeof k atIndex:0];
+    [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [ce endEncoding];
+}
+// the textures of MTSR for the scene w x h and the output ow x oh
+static void tsr_setup(NSUInteger w, NSUInteger h, NSUInteger ow, NSUInteger oh, MTLPixelFormat fmt) {
+    if (!E.tsr_mv || E.tsr_mv.width != w || E.tsr_mv.height != h) {
+        E.tsr_mv = taa_tex(w, h, MTLPixelFormatRG16Float, 0, "MTSR motion");
+        E.tsr_dz = taa_tex(w, h, MTLPixelFormatR32Float, 0, "MTSR depth");
+    }
+    if (!E.tsr_out || E.tsr_out.width != ow || E.tsr_out.height != oh || E.tsr_out.pixelFormat != fmt) {
+        E.tsr_out = taa_tex(ow, oh, fmt, 0, "MTSR output");
+        rt_log("[d3d9] MTSR temporal %s %lux%lu to %lux%lu (scale %.2f), format %lu", ow == w && oh == h ? "anti-aliasing" : "upscaling",
+               (unsigned long)w, (unsigned long)h, (unsigned long)ow, (unsigned long)oh,
+               fmaxf((float)ow / (float)w, (float)oh / (float)h), (unsigned long)fmt);
+    }
+}
+void d3d9_enh_taa_release(int metalfx, int mtsr) {
+    if (metalfx && E.taa) {
+        // the command buffers of the frames keep the scaler's textures until the GPU completed them
+        E.taa = nil; E.taa_mv = nil; E.taa_dz = nil; E.taa_out = nil;
+        E.taa_w = E.taa_h = E.taa_ow = E.taa_oh = 0;
+        rt_log("[d3d9] MetalFX temporal scaler released (another Anti-Aliasing setting is in use)");
+    }
+    if (mtsr) {
+        d3d9_mtsr_release();   // waits for the GPU: MTSR's command buffers do not keep these textures
+        E.tsr_mv = nil; E.tsr_dz = nil; E.tsr_out = nil;
+    }
+}
 int d3d9_enh_taa(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> out,
-                 const float *reproj, float jx, float jy, int reset) {
+                 const float *reproj, float jx, float jy, int reset, int tsr, float zn, float zf) {
     NSUInteger w = color.width, h = color.height;
     if (color.sampleCount > 1 || depth.sampleCount > 1 || depth.width != w || depth.height != h) {
         if (!E.logged_taa_ms) rt_log("[d3d9] anti-aliasing: the scene is multisampled or its depth buffer (%lux%lu) differs from the "
@@ -1385,22 +1429,24 @@ int d3d9_enh_taa(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> colo
             rt_fatal("[d3d9] upscaling: the output (%lux%lu, format %lu) does not fit the scene (%lux%lu, format %lu)",
                      (unsigned long)out.width, (unsigned long)out.height, (unsigned long)out.pixelFormat, (unsigned long)w,
                      (unsigned long)h, (unsigned long)color.pixelFormat);
+        if (tsr) {
+            tsr_setup(w, h, out.width, out.height, color.pixelFormat);
+            taa_motion_pass(cb, depth, E.tsr_mv, E.tsr_dz, reproj, jx, jy, w, h);
+            // MTSR's offset is the pixel's shading position (center + offset); the scene draws moved by jx, jy
+            d3d9_mtsr_encode(dev, cb, color, E.tsr_dz, E.tsr_mv, E.tsr_out, -jx, -jy, zn, zf, reset);
+            id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+            be.label = @"Anti-aliasing output (MTSR)";
+            [be copyFromTexture:E.tsr_out toTexture:out];
+            [be endEncoding];
+            if (!E.logged_taa) { rt_log("[d3d9] anti-aliasing (MTSR): first frame (jitter %.3f %.3f, %s)", jx, jy, reproj ? "camera motion" : "no camera motion"); E.logged_taa = 1; }
+            return 1;
+        }
         taa_setup(w, h, out.width, out.height, color.pixelFormat);
         id<MTLFXTemporalScaler> sc = E.taa;
         if (E.taa_new) { reset = 1; E.taa_new = 0; }
         if ((color.usage & sc.colorTextureUsage) != sc.colorTextureUsage)
             rt_fatal("[d3d9] anti-aliasing: the back buffer texture lacks the usage 0x%lx that MetalFX needs", (unsigned long)sc.colorTextureUsage);
-        TC k; memset(&k, 0, sizeof k);
-        if (reproj) { memcpy(k.r, reproj, sizeof k.r); k.valid = 1; }
-        k.size[0] = (float)w; k.size[1] = (float)h;
-        k.jclip[0] = 2.0f * jx / (float)w; k.jclip[1] = -2.0f * jy / (float)h;
-        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-        ce.label = @"Anti-aliasing motion";
-        [ce setComputePipelineState:E.taa_motion];
-        [ce setTexture:depth atIndex:0]; [ce setTexture:E.taa_mv atIndex:1]; [ce setTexture:E.taa_dz atIndex:2];
-        [ce setBytes:&k length:sizeof k atIndex:0];
-        [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-        [ce endEncoding];
+        taa_motion_pass(cb, depth, E.taa_mv, E.taa_dz, reproj, jx, jy, w, h);
         sc.colorTexture = color; sc.depthTexture = E.taa_dz; sc.motionTexture = E.taa_mv; sc.outputTexture = E.taa_out;
         sc.jitterOffsetX = jx; sc.jitterOffsetY = jy;
         sc.reset = reset ? YES : NO;

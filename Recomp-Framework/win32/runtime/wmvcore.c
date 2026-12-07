@@ -196,14 +196,14 @@ static void convert(Reader *r, Output *o, AVFrame *f) {
                 int strides[3] = {w, w / 2, w / 2};
                 sws_scale(o->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, planes, strides);
             }
-            enqueue(o, buf, ysz + 2 * csz, t, d, f->key_frame ? 1 : 0);
+            enqueue(o, buf, ysz + 2 * csz, t, d, (f->flags & AV_FRAME_FLAG_KEY) ? 1 : 0);
         } else {                // RGB32, bottom-up like a DIB
             uint32_t len = (uint32_t)(w * h * 4), buf = gmalloc(len);
             o->sws = sws_getCachedContext(o->sws, f->width, f->height, f->format, w, h, AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
             uint8_t *dst = (uint8_t *)G2H(buf) + (size_t)(h - 1) * (size_t)w * 4;
             uint8_t *planes[1] = {dst}; int strides[1] = {-w * 4};
             sws_scale(o->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, planes, strides);
-            enqueue(o, buf, len, t, d, f->key_frame ? 1 : 0);
+            enqueue(o, buf, len, t, d, (f->flags & AV_FRAME_FLAG_KEY) ? 1 : 0);
         }
     } else {
         if (!o->swr) {

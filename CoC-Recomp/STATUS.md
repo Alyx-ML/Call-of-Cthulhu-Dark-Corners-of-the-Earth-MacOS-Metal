@@ -1172,3 +1172,66 @@ Verification:
 - No file in the zip contains the user name of the build Mac (byte search of all files).
 - Headless run with an empty data folder and a quarantine attribute on `Contents/Helpers/llvm`: the conversion completed, and the intro videos decoded with the FFmpeg dylibs of the app.
 - Not verified: the window during the conversion (no screenshots), a Mac with less memory or fewer processors, the first open of a downloaded app (Gatekeeper asks the player to approve an app with no Developer ID).
+
+## 2026-12-01: MTSR in the Anti-Aliasing setting
+
+The Anti-Aliasing setting (in-game Enhancements menu and launcher) has the values Off, MetalFX Native, Quality (1.5x), Balanced (1.7x), Performance (2x), and MTSR Native, Quality (1.5x), Balanced (1.7x), Performance (2x). The values 0 to 4 of `anti_aliasing` in `Enhancements.cfg` keep their meaning; MTSR is 5 to 8.
+
+- `MTSR/` (the MTSR package of github.com/Alyx-ML/MTU, not changed): `win32.mk` compiles `src/MTSR.mm` (C++23) into the runtime and `src/MTSR.metal` into `Contents/Resources/MTSR.metallib`. `Makefile` sets `MTSR_DIR = MTSR`.
+- `runtime/d3d9_mtsr.mm`: MTSR records into Metal 4 command buffers and the renderer into Metal 3 command buffers. A Metal 4 queue runs MTSR between the Metal 3 work before and after it, synchronized with one shared event; the CPU does not wait in the frame. Three command allocators; the textures of the renderer are in a residency set of the queue. The upscaler loads `MTSR.metallib` by its path (a missing or wrong file stops the program with a message).
+- `d3d9_enhance.m`: the MTSR settings use the same motion vectors (camera motion, render pixels), the R32Float depth copy, the scene sizes and the output copy as MetalFX. `d3d9_metal.m`: the sub-pixel offsets of the MTSR settings come from MTSR's own sequence; near and far planes from the scene camera; the texture LOD bias is the same as with MetalFX.
+
+Verification:
+
+- `make app`: no new warnings.
+- Headless runs into a level: MTSR Quality (1200x750 to 1800x1125) from frame 984 to frame 4200, no error; the same with `MTL_DEBUG_LAYER=1` (Metal API validation) to frame 4800, no validation error; MTSR Native (1800x1125) to frame 3000, no error. Camera near 8, far 50014.
+- Not verified: the image on the screen (no screenshots), GPU time against MetalFX, a MetalFX run after this change (stopped on request), a change of the window size while MTSR runs.
+
+## 2026-12-07: Corrections after the code audit
+
+An audit of the code found seven problems. This section records the corrections.
+
+### MTSR: the rules of the package
+
+The MTSR package (`MTSR/`, the files of 2026-12-06) has the file `MTSR/INTEGRATION.md` with rules for a port. The port now obeys these rules:
+
+- Rule 1: the app has `MTSR/lib/MTSR.metallib` of the package in `Contents/Resources`. `win32.mk` no longer compiles `src/MTSR.metal`. The build stops if the library does not have the kernel `mtsr_abi_<n>` that `src/MTSR.metal` names (the check that MTSR does at startup).
+- Rule 2: the scene size of the MTSR settings comes from `mtsr::renderSize` (`d3d9_mtsr_render_size`). With a back buffer of 1800 x 1125, Performance draws 900 x 562. The MetalFX settings keep their sizes.
+- Rule 4: with an MTSR setting, the texture mip bias of the scene draws is log2(scene width / back buffer width): 0 for Native, -0.58, -0.77 and -1 for Quality, Balanced and Performance. Before, the MTSR settings had the bias of MetalFX (1 lower). `d3d9_mtsr.mm` sets `cfg.tuning.sharpenStillGrowth = 0`, as rule 4 tells a port to do with this bias. All other tuning values stay at their defaults.
+- Rule 8: the history starts again on a camera cut. `d3d9_metal.m` (`taa_cut`) tests 5 x 5 points of the screen at 5 distances from the near plane to the far plane. If no point was in the view of the last frame, the frame is a cut. The MetalFX settings use the same test.
+- Rule 9: `d3d9_mtsr.mm` keeps each texture of the renderer until the GPU completed the last MTSR frame that used it. The residency set holds only textures in use (at most 16).
+
+Differences that remain (the notes that the rules ask for):
+
+- Rule 5: the motion vectors have only the motion of the camera. A moving object or character has no motion of its own. Direct3D 9 gives the renderer no transform of the last frame for a draw. Motion for each object needs the vertex shader of each draw with the constants of the last frame, and a second render target for all scene pipelines. This work is not done.
+- Rule 8: the cut test does not find a cut to a camera that sees a part of the same space. MTSR then rejects the history of each pixel by its depth.
+- Rule 9: MTSR has its own Metal 4 command queue, synchronized with the renderer by one shared event. The renderer records Metal 3 command buffers, so MTSR cannot use the queue of the scene.
+- Rule 10: the MetalFX settings keep the texture mip bias of the MetalFX guide of Apple (log2(scene width / back buffer width) - 1). Thus MTSR and MetalFX do not have the same bias. Use this fact when you compare their images.
+- Rule 6 is obeyed: the game's post-processing, the bloom, the tone mapping, the film grain and the UI are after MTSR. Global illumination, ambient occlusion and contact shadows are before MTSR.
+
+When the Anti-Aliasing setting changes, the renderer releases the scaler that the new setting does not use (`d3d9_enh_taa_release`): the MTSR upscaler with its textures, or the MetalFX scaler.
+
+### Errors after Play
+
+- `rt_log_file` (`rt32.c`): when the error stream goes to `/dev/null` (the player opened the app from Finder), the app writes the stream to `game.log` in the data folder. The file of the last start is `game.log.prev`. A terminal or a redirected stream stays as it is.
+- `rt_fatal_alert` (`rt32.c`): an error that stops the program shows an alert with the reason and the path of the log file (`CFUserNotificationDisplayAlert`, from any thread). The pointer goes back to the player first (`rt_cocoa_show_pointer`). A headless run shows no alert.
+- `rt_fatal` and the start errors of `game.c` (`start_error`) use the alert.
+
+### Build
+
+- The translated code follows the conversion ID. `build/conv_id` changes only when the hash of the conversion inputs changes. `build/gen.ok` depends on `build/conv_id`, so a change of the translator, the patches, the import shims, the headers, the flags or the compiler translates the game again. `make app` does the translation; a separate `make gen` is not necessary. The objects and the link of the game bundle are in a second make (`gen-link`), which reads the list of code files after the translation.
+- `make test` runs two tests. `test-shaders` translates the 119 shaders of `Resources/PC/SHADERS` and compiles them with Metal. `test-translators` compares the files of the translator in C with the files of the translator in Python (`diff -r`).
+- The runtime and the game project compile with `-Wall -Wextra -Wno-unused-parameter`. The import shims, the COM methods and the callbacks have fixed signatures, so unused parameters are not reported. Corrections for the 17 other warnings: `COM_IUNKNOWN` gives all fields; `wmvcore.c` reads `AV_FRAME_FLAG_KEY` in place of the deprecated `key_frame`; `d3d9_metal.m` and `d3d9_nrd.mm` compile the deprecated `fastMathEnabled` only for a minimum macOS before 15; the activity token of a headless run is marked as kept.
+- `d3d9_nrd.mm` sets `mathMode` to safe and `mathFloatingPointFunctions` to precise. A test program showed that `fastMathEnabled = NO` set these two values, so the NRD shaders compile as before.
+- First-start setup: the 10-minute limit of a compile process uses `CLOCK_UPTIME_RAW`. The clock does not count the time that the Mac sleeps.
+- `ffmpeg.mk` and `nrd.mk` name the commits of their sources and no longer refer to `install.sh`. The README has a section "Build from source".
+
+### Verification
+
+- `make -j8 app`: no compiler warning. Two tool warnings remain: the linker reports that the Homebrew SDL3 is built for macOS 27.2 (the app is built for 26.0), and `strip` reports that it invalidates the signature (the build signs the app after that step). The signature of the app is valid. The conversion ID did not change (`3b8827f3e7e8a802`).
+- `make test`: 119 shaders found, 112 unique shaders compiled; the two translators wrote the same files.
+- A build with a changed patch file translated and linked the game again. A build with no change did not.
+- Headless run with MTSR Performance to frame 5400: scene 900 x 562 to 1800 x 1125, texture LOD bias -1.0, shaders from `MTSR.metallib` of the package, no error.
+- Headless run with MetalFX Quality to frame 4200: scene 1200 x 750, texture LOD bias -1.6 (as before), no error.
+- A start error with the error stream at `/dev/null` wrote `game.log`; a second start kept the first file as `game.log.prev`. With a redirected stream, the message went to that stream.
+- Not verified: the image on the screen (no screenshots); the alert on the screen (the test runs are headless); a change of the Anti-Aliasing setting during a run (the release of a scaler); a camera cut during a run (no cut occurred in the test runs); a start on macOS 26.

@@ -28,6 +28,7 @@
 #include "d3d9_internal.h"
 #include "d3d9_prelude.h"
 #include "rt_enh.h"
+#include "d3d9_mtsr.h"
 #include <math.h>
 #include <mach/mach_time.h>
 #include <string.h>
@@ -511,7 +512,8 @@ struct Device {
     int taa_vp_ok;                 // taa_vp holds a camera
     // upscaling (rt_enh.h aa 2 .. 4, up_redirect): the scene draws of a frame go into up_color and up_depth, which are
     // smaller than the back buffer by RT_ENH_AA_SCALES; enh_apply upscales them into the back buffer (up_out)
-    int up_lvl;                    // the value of rt_enh->aa for the frame up_lvl_f (aa_level)
+    int up_lvl;                    // the mode of rt_enh->aa (RT_ENH_AA_MODE) for the frame up_lvl_f (aa_level)
+    int up_tsr;                    // rt_enh->aa of that frame is an MTSR setting (RT_ENH_AA_IS_MTSR)
     uint32_t up_lvl_f;
     int up_block;                  // 1: up_redirect is 0 (the clear of the back buffer itself, begin_pass_flush_clear)
     int up_want;                   // 1: the pass is for a draw with a depth test (the scene can start, up_redirect)
@@ -570,7 +572,8 @@ static void ensure_cmd(Device *d) {
 static uint64_t cur_serial(Device *d) { ensure_cmd(d); return d->serial; }
 static void begin_pass_flush_clear(Device *d);
 static int aa_level(Device *d);
-static const float aa_scales[RT_ENH_AA_MAX + 1] = RT_ENH_AA_SCALES;   // the upscaling factor of each aa value
+static const float aa_scales[RT_ENH_AA_MODES] = RT_ENH_AA_SCALES;   // the upscaling factor of each aa mode
+static uint32_t enh_bb_w, enh_bb_h;   // the back buffer of the last device reset (d3d9_enh_back_buffer)
 static void end_pass(Device *d) {
     if (d->enc) { [d->enc endEncoding]; d->enc = nil; }
 }
@@ -1376,7 +1379,11 @@ static D3D9Fn *compile_fn(Device *d, char *src, const char *entry, const char *w
     NSString *s = [[NSString alloc] initWithBytesNoCopy:src length:strlen(src) encoding:NSUTF8StringEncoding freeWhenDone:YES];
     if (!s) { free(src); rt_log("[d3d9] %s %08x: generated source is not UTF-8", what, hash); return e; }
     MTLCompileOptions *o = [MTLCompileOptions new];
+#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 150000
+    o.mathMode = MTLMathModeSafe;
+#else
     if (@available(macOS 15.0, *)) o.mathMode = MTLMathModeSafe; else o.fastMathEnabled = NO;
+#endif
     NSError *err = nil;
     id<MTLLibrary> lib = [d->mtl newLibraryWithSource:s options:o error:&err];
     const char *dump = getenv("D3D9_MSL_DIR");
@@ -1723,13 +1730,25 @@ static int up_redirect(Device *d) {
     if (!d->ds) return d->up_frame == f;
     return d->ds->tex->ms == 1 && d->ds->w == r0->w && d->ds->h == r0->h;
 }
+// The scene size (w x h) of the anti-aliasing mode of this frame (d->up_lvl 1..4) for the back buffer W x H. MetalFX
+// takes the back buffer size / the factor of the mode, rounded. MTSR takes the render size of its package
+// (d3d9_mtsr_render_size; INTEGRATION.md section 2).
+static void up_scene_size(const Device *d, uint32_t W, uint32_t H, uint32_t *w, uint32_t *h) {
+    if (d->up_tsr) d3d9_mtsr_render_size(d->up_lvl, W, H, w, h);
+    else {
+        float k = aa_scales[d->up_lvl];
+        *w = (uint32_t)lroundf((float)W / k); *h = (uint32_t)lroundf((float)H / k);
+    }
+    if (*w < 1) *w = 1;
+    if (*h < 1) *h = 1;
+}
 // the scene copies for the back buffer bt (and its depth buffer dt, or NULL) at the scale of this frame
 static void up_targets(Device *d, Tex *bt, Tex *dt) {
-    float k = aa_scales[d->up_lvl];
     NSUInteger W = bt->mtl.width, H = bt->mtl.height;
-    NSUInteger w = (NSUInteger)lroundf((float)W / k), h = (NSUInteger)lroundf((float)H / k);
-    if (w < 1) w = 1;
-    if (h < 1) h = 1;
+    if (W > UINT32_MAX || H > UINT32_MAX) rt_fatal("[d3d9] upscaling: the back buffer is too large");
+    uint32_t sw, sh;
+    up_scene_size(d, (uint32_t)W, (uint32_t)H, &sw, &sh);
+    NSUInteger w = sw, h = sh;
     d->up_sx = (float)w / (float)W; d->up_sy = (float)h / (float)H;
     if (!d->up_color || d->up_color.width != w || d->up_color.height != h || d->up_color.pixelFormat != bt->mtl.pixelFormat) {
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:bt->mtl.pixelFormat width:w height:h mipmapped:NO];
@@ -2124,19 +2143,26 @@ static void clear_quad(Device *d, uint32_t flags, const float *col, float z, uin
 // MetalFX (d3d9_enh_taa) needs the 3D scene of each frame at a different sub-pixel position. The offset of frame f is
 // the Halton (2, 3) point of index f mod n + 1, minus 0.5, in pixels of the scene. n is the phase count of the MetalFX
 // integration guide of Apple, ceil(8 x scale^2): 8 for anti-aliasing (scale 1), 18, 24 and 32 for upscaling 1.5x, 1.7x
-// and 2x. A frame after a frame without anti-aliasing, or after a change of the setting, gets no offset (MetalFX starts
-// its history again in that frame). The draws into the back buffer with a depth buffer (with upscaling: the draws into
+// and 2x. The MTSR settings use MTSR's own sequence (d3d9_mtsr_jitter, for the scene width and the back buffer width):
+// MTSR finds changed content by comparing frames with the same offset of its sequence. A frame after a frame without
+// anti-aliasing, or after a change of the setting, gets no offset (the history starts again in that frame). The draws into the back buffer with a depth buffer (with upscaling: the draws into
 // the scene copies), before the end of the opaque scene (enh_apply), move by the offset; the post-processing and the
 // UI after it do not.
-// the value of rt_enh->aa for this frame: read once in each frame, so that a change in the menu takes effect at the
-// start of the next frame
+// the mode of rt_enh->aa for this frame (0 off, 1 native, 2..4 upscaling; d->up_tsr: with MTSR): read once in each
+// frame, so that a change in the menu takes effect at the start of the next frame
 static int aa_level(Device *d) {
     uint32_t f = d->frame + 1;
     if (d->up_lvl_f != f) {
-        int l = rt_enh ? rt_enh->aa : 0;
-        if (l < 0 || l > RT_ENH_AA_MAX) l = 0;
-        if (l != d->up_lvl) d->taa_frame = 0;
-        d->up_lvl = l; d->up_lvl_f = f;
+        int a = rt_enh ? rt_enh->aa : 0;
+        if (a < 0 || a > RT_ENH_AA_MAX) a = 0;
+        int l = RT_ENH_AA_MODE(a), t = RT_ENH_AA_IS_MTSR(a);
+        if (l != d->up_lvl || t != d->up_tsr) {
+            d->taa_frame = 0;
+            // the scaler that the new setting does not use gives back its GPU memory (the command buffer of the last
+            // frame is committed: Present commits it before the frame number changes)
+            d3d9_enh_taa_release(l == 0 || t, l == 0 || !t);
+        }
+        d->up_lvl = l; d->up_tsr = t; d->up_lvl_f = f;
     }
     return d->up_lvl;
 }
@@ -2150,6 +2176,16 @@ static int taa_offset(Device *d, uint32_t f, float o[2]) {
     o[0] = o[1] = 0.0f;
     int l = aa_level(d);
     if (l < 1 || d->taa_frame == 0 || d->taa_frame != f - 1) return 0;
+    if (d->up_tsr) {
+        // the scene width of this mode (up_targets) and the back buffer width; MTSR's offset is the shading position
+        // of a pixel (its center + the offset), so the scene draws move by the opposite offset
+        uint32_t W = enh_bb_w, w = W, h = enh_bb_h;
+        if (l >= 2) up_scene_size(d, enh_bb_w, enh_bb_h, &w, &h);
+        float x, y;
+        d3d9_mtsr_jitter(f, w, W, &x, &y);
+        o[0] = -x; o[1] = -y;
+        return 1;
+    }
     uint32_t i = f % (uint32_t)ceilf(8.0f * aa_scales[l] * aa_scales[l]) + 1;
     o[0] = taa_halton(i, 2) - 0.5f; o[1] = taa_halton(i, 3) - 0.5f;
     return 1;
@@ -2157,15 +2193,41 @@ static int taa_offset(Device *d, uint32_t f, float o[2]) {
 // The texture LOD bias of the scene draws with an offset: log2(input size / output size) - 1 (the MetalFX
 // integration guide of Apple): -1 for anti-aliasing, -1.58, -1.77 and -2 for upscaling 1.5x, 1.7x and 2x. It is added
 // to D3DSAMP_MIPMAPLODBIAS. MetalFX gets back the detail of the sharper mipmap levels from the offsets of the frames.
+// With MTSR, the bias is log2(scene width / back buffer width), with no further -1 (the package's INTEGRATION.md,
+// section 4): 0 for anti-aliasing, -0.58, -0.77 and -1 for upscaling 1.5x, 1.7x and 2x.
 // the offset of this draw (o, pixels of the scene with y down); returns its texture LOD bias (0 without an offset)
 static float taa_draw_offset(Device *d, float o[2]) {
     uint32_t f = d->frame + 1;
     const Surf *r0 = d->rt[0];
     int l = aa_level(d);
     int scene = l >= 2 ? d->pass_up : r0 && r0->swap && d->ds && d->enh_done != f;
-    if (scene && taa_offset(d, f, o)) return -log2f(aa_scales[l]) - 1.0f;
+    if (scene && taa_offset(d, f, o)) {
+        if (!d->up_tsr) return -log2f(aa_scales[l]) - 1.0f;
+        uint32_t w = enh_bb_w, h = enh_bb_h;
+        if (l >= 2) up_scene_size(d, enh_bb_w, enh_bb_h, &w, &h);
+        return enh_bb_w ? log2f((float)w / (float)enh_bb_w) : 0.0f;
+    }
     o[0] = o[1] = 0.0f;
     return 0.0f;
+}
+// A camera cut: 1 when the view of this frame and the view of the last frame share no point of the test, so the last
+// frame has no history for this frame. rp: the rows of inverse(this frame's view-projection) x the last frame's
+// view-projection (row vectors): it moves a point from the clip space of this frame to that of the last frame. P: the
+// projection of this frame; zn, zf: its near and far planes. The test takes 5 x 5 points of the screen at 5
+// distances from zn to zf (equal ratios). A cut to a camera that sees a part of the same space is not found: the
+// scaler then rejects the history of each pixel by its depth.
+static int taa_cut(const float *rp, const float *P, float zn, float zf) {
+    if (!(zn > 0.0f) || !(zf > zn)) return 0;
+    for (int k = 0; k < 5; k++) {
+        float dist = zn * powf(zf / zn, (float)k / 4.0f);
+        float z = P[10] + P[14] / dist;   // the depth of the distance (0 at zn, 1 at zf)
+        for (int j = 0; j < 5; j++) for (int i = 0; i < 5; i++) {
+            float x = (float)i * 0.5f - 1.0f, y = (float)j * 0.5f - 1.0f, q[4];
+            for (int c = 0; c < 4; c++) q[c] = x * rp[c] + y * rp[4 + c] + z * rp[8 + c] + rp[12 + c];
+            if (q[3] > 0.0f && fabsf(q[0]) <= q[3] && fabsf(q[1]) <= q[3] && q[2] >= 0.0f && q[2] <= q[3]) return 0;
+        }
+    }
+    return 1;
 }
 
 // ---------------- constants ----------------
@@ -2615,7 +2677,6 @@ void d3d9_enh_light_pass(uint32_t w, uint32_t h, uint32_t fmt, uint32_t creg) {
 }
 // d3d9_enh_camera_vs: the camera comes from the vertex shader constants creg .. creg + 3
 static struct { int on; uint32_t creg; } enh_camvs;
-static uint32_t enh_bb_w, enh_bb_h;   // the back buffer of the last device reset (d3d9_enh_back_buffer)
 void d3d9_enh_back_buffer(uint32_t *w, uint32_t *h) { *w = enh_bb_w; *h = enh_bb_h; }
 void d3d9_enh_camera_vs(uint32_t creg) {
     if (creg > 256 - 4) rt_fatal("[d3d9] d3d9_enh_camera_vs: bad constant register c%u", creg);
@@ -2908,11 +2969,18 @@ static void enh_apply(Device *d) {
         int motion = have_cam && cont && d->taa_vp_ok && mat_inv(vp, iv);
         if (motion) mat_mul(iv, d->taa_vp, rp);
         if (up && !d->enh_depth) rt_fatal("[d3d9] upscaling: the scene of frame %u has no depth buffer", f);
-        if (d3d9_enh_taa(d->mtl, d->cmd, d->enh_color, d->enh_depth, up ? d->up_out : d->enh_color, motion ? rp : NULL, o[0], o[1], !cont)) {
+        // the near and far planes of the camera (MTSR), from the projection (as in the log of the scene camera)
+        const float *P = d->enh_sc.proj;
+        float zn = P[10] != 0.0f ? -P[14] / P[10] : 0.0f, zf = P[10] != 1.0f ? P[14] / (1.0f - P[10]) : 0.0f;
+        // the history starts again after a frame without anti-aliasing and on a camera cut
+        int cut = motion && taa_cut(rp, P, zn, zf);
+        if (cut) rt_log("[d3d9] anti-aliasing: camera cut at frame %u, the history starts again", f);
+        if (d3d9_enh_taa(d->mtl, d->cmd, d->enh_color, d->enh_depth, up ? d->up_out : d->enh_color, motion ? rp : NULL, o[0], o[1],
+                         !cont || cut, d->up_tsr, zn, zf)) {
             d->taa_frame = f;
             d->taa_vp_ok = have_cam;
             memcpy(d->taa_vp, vp, sizeof vp);
-        } else if (up) rt_fatal("[d3d9] upscaling: MetalFX did not take the scene of frame %u", f);
+        } else if (up) rt_fatal("[d3d9] upscaling: %s did not take the scene of frame %u", d->up_tsr ? "MTSR" : "MetalFX", f);
         // the depth buffer of the back buffer gets the scene depth at its size, for the draws after the scene
         if (up) d3d9_enh_depth_up(d->mtl, d->cmd, d->enh_depth, d->enh_depth_src);
     }

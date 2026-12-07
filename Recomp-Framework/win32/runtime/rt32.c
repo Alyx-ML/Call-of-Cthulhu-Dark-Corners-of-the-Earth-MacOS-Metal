@@ -9,6 +9,8 @@
 #include <execinfo.h>
 #include <dlfcn.h>
 #include <sys/ucontext.h>
+#include <sys/stat.h>
+#include <CoreFoundation/CoreFoundation.h>
 
 int rt_verbose;
 int rt_headless;   // no window on screen, no activation: the app stays in the background and the guest sees itself active
@@ -21,10 +23,55 @@ void rt_log(const char *fmt, ...) {
     pthread_mutex_unlock(&log_mu);
     va_end(ap);
 }
+static char log_path[1100];   // the log file of rt_log_file ("" when the error stream stayed as it was)
+void rt_log_file(const char *name) {
+    struct stat err, null;
+    if (fstat(STDERR_FILENO, &err) != 0 || stat("/dev/null", &null) != 0) return;
+    if (!S_ISCHR(err.st_mode) || err.st_rdev != null.st_rdev) return;
+    char path[sizeof log_path], prev[sizeof log_path + 8];
+    int r = snprintf(path, sizeof path, "%s/%s", rt_data_dir, name);
+    if (r <= 0 || (size_t)r >= sizeof path) return;   // no file; the stream stays at /dev/null
+    snprintf(prev, sizeof prev, "%s.prev", path);
+    int kept = rename(path, prev) == 0 || errno == ENOENT;
+    int rename_errno = errno;
+    if (!freopen(path, "w", stderr)) {
+        // a failed freopen closes the stream: the runtime writes to it, so it goes to /dev/null again
+        if (!freopen("/dev/null", "w", stderr)) _exit(1);
+        return;
+    }
+    setvbuf(stderr, NULL, _IONBF, 0);   // a crash must not lose the last lines
+    memcpy(log_path, path, (size_t)r + 1);
+    if (!kept) fprintf(stderr, "[rt] the log file of the last start was not kept: %s\n", strerror(rename_errno));
+}
+void rt_cocoa_show_pointer(void);   // cocoa32.m
+void rt_fatal_alert(const char *text) {
+    static int shown;
+    if (rt_headless) return;
+    if (__atomic_exchange_n(&shown, 1, __ATOMIC_ACQ_REL)) for (;;) pause();   // the first caller stops the program
+    rt_cocoa_show_pointer();
+    char msg[2600];
+    if (log_path[0]) snprintf(msg, sizeof msg, "%s\n\nThe log file has the details:\n%s", text, log_path);
+    else snprintf(msg, sizeof msg, "%s", text);
+    char head[300];
+    snprintf(head, sizeof head, "%s stopped because of an error", rt_game.name ? rt_game.name : "The game");
+    CFStringRef h = CFStringCreateWithCString(NULL, head, kCFStringEncodingUTF8);
+    CFStringRef m = CFStringCreateWithCString(NULL, msg, kCFStringEncodingUTF8);
+    if (h && m) {
+        CFOptionFlags answer = 0;
+        SInt32 e = CFUserNotificationDisplayAlert(0, kCFUserNotificationStopAlertLevel, NULL, NULL, NULL, h, m, CFSTR("Quit"),
+                                                  NULL, NULL, &answer);
+        if (e != 0) fprintf(stderr, "[rt] the error alert was not shown (CFUserNotification error %d)\n", (int)e);
+    } else fprintf(stderr, "[rt] the error alert was not shown (the text is not UTF-8, or out of memory)\n");
+    if (h) CFRelease(h);
+    if (m) CFRelease(m);
+}
 void rt_fatal(const char *fmt, ...) {
+    char msg[1024];
     va_list ap; va_start(ap, fmt);
-    fprintf(stderr, "[rt] fatal: "); vfprintf(stderr, fmt, ap); fputc('\n', stderr);
+    vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
+    fprintf(stderr, "[rt] fatal: %s\n", msg);
+    rt_fatal_alert(msg);
     abort();
 }
 

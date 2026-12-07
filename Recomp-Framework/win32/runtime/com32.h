@@ -42,4 +42,5 @@ uint32_t com_AddRef(CPU *c, ComObj *self, const ComMethod *m);
 uint32_t com_Release(CPU *c, ComObj *self, const ComMethod *m);
 // detach and free the guest side of an object whose host lifetime ended (bridged objects)
 void com_unwrap_free(ComObj *o);
-#define COM_IUNKNOWN {"QueryInterface", 3, com_QueryInterface, 0}, {"AddRef", 1, com_AddRef, 0}, {"Release", 1, com_Release, 0}
+#define COM_IUNKNOWN {"QueryInterface", 3, com_QueryInterface, 0, NULL, 0}, {"AddRef", 1, com_AddRef, 0, NULL, 0}, \
+                     {"Release", 1, com_Release, 0, NULL, 0}

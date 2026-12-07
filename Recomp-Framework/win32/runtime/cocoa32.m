@@ -277,6 +277,14 @@ void rt_cocoa_release_pointer(void) {
     if (__atomic_exchange_n(&pointer_held, 0, __ATOMIC_RELAXED)) CGAssociateMouseAndMouseCursorPosition(true);
 }
 
+// an error alert follows (rt_fatal_alert, any thread): the player gets the pointer back
+void rt_cocoa_show_pointer(void) {
+    if (!__atomic_exchange_n(&pointer_held, 0, __ATOMIC_RELAXED)) return;
+    CGAssociateMouseAndMouseCursorPosition(true);
+    if ([NSThread isMainThread]) [NSCursor unhide];
+    else dispatch_async(dispatch_get_main_queue(), ^{ [NSCursor unhide]; });
+}
+
 // called from the game thread; returns the window's CAMetalLayer (retained)
 void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h) {
     __block CAMetalLayer *layer = nil;
@@ -433,7 +441,7 @@ void rt_cocoa_run(void (*fn)(void)) {
         // RT_HEADLESS: no Dock icon, no menu bar, no activation
         [NSApp setActivationPolicy:rt_headless ? NSApplicationActivationPolicyProhibited : NSApplicationActivationPolicyRegular];
         // a background app is put in App Nap, which delays and coalesces its timers (RT_INPUT) and throttles it
-        static id<NSObject> no_nap;
+        static id<NSObject> no_nap __attribute__((unused));   // kept: the activity lasts as long as this object
         if (rt_headless)
             no_nap = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
                                                                    reason:@"RT_HEADLESS run"];

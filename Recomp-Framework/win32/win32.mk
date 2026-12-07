@@ -7,9 +7,10 @@
 #   GAME_SRC  = src/game.c                # main(): settings, rt_init, rt_run; plus game-specific natives
 #   NATIVE    = native.txt                # optional: guest functions replaced by native ones (addr name)
 #   PATCHES   = patches.txt               # optional: guest instructions replaced by C (addr code)
+#   MTSR_DIR  = MTSR                      # the MTSR package (include/MTSR.h, src/MTSR.mm, src/MTSR.metal), no spaces
 #   include $(FW)/win32/win32.mk
 #
-# Targets: gen (translate), boot (link), runtime (compile check without the game), clean.
+# Targets: gen (translate), boot (link), runtime (compile check without the game), app, test, clean.
 
 CC        ?= clang
 PYTHON    ?= python3
@@ -26,9 +27,13 @@ W32       = $(FW)/win32
 include $(W32)/llvm.mk
 include $(W32)/capstone.mk
 
+# WARN: the translated game code (GEN_FLAGS) has variables, labels and comparisons that it does not use.
+# RT_WARN: the runtime and the game project compile with all warnings. Unused parameters are not reported: the import
+# shims, the COM methods and the callbacks have fixed signatures, and most of them do not use each parameter.
 WARN       = -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-label -Wno-parentheses-equality
+RT_WARN    = -Wall -Wextra -Wno-unused-parameter
 W32_INC    = -I$(W32)/runtime
-CFLAGS    ?= -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(WARN) $(W32_INC)
+CFLAGS    ?= -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(RT_WARN) $(W32_INC)
 # the runtime and the game sources read the tables of the game bundle (tables32.h, rt_load_game)
 CFLAGS    += -DRT_GAME_LIBRARY
 # the translated game code compiles without the macOS SDK (gen_include: the C library functions that it uses), as
@@ -48,8 +53,15 @@ $(BUILD)/provided.txt: $(BUILD)/$(APP_NAME)
 TRANSLATE = $(BUILD)/translate32
 TRANSLATE_OPTS = --provided $(BUILD)/provided.txt $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES))
 
-gen: $(BUILD)/provided.txt $(TRANSLATE)
+# The translation is made again when an input of the conversion changes: conv_id (the next rule) is the hash of
+# these inputs, and its file changes only when the hash changes. Thus a change of the translator, the patches, the
+# import shims, the headers, the flags or the compiler translates and compiles the game code again, and the game
+# bundle always agrees with the conversion ID. Other changes of the runtime keep the translated code.
+GEN_STAMP = $(BUILD)/gen.ok
+$(GEN_STAMP): $(BUILD)/conv_id $(TRANSLATE) $(GAME_EXE)
 	$(TRANSLATE) $(GAME_EXE) $(GEN_DIR) $(TRANSLATE_OPTS)
+	touch $@
+gen: $(GEN_STAMP)
 
 # conv_id: the conversion ID of the app, a hash of the inputs of the conversion (the translator, the headers of the
 # translated code, the patches, the import shims of the runtime, the link library, the compile flags and the
@@ -59,7 +71,7 @@ CONV_INPUTS = $(W32)/convert/translate32.c $(W32)/convert/translate32.h $(W32)/r
               $(wildcard $(W32)/gen_include/*.h) $(W32)/gen_lib/libSystem.tbd $(PATCHES) $(NATIVE) $(BUILD)/provided.txt
 $(BUILD)/conv_id: $(CONV_INPUTS) $(W32)/win32.mk $(LLVM_BIN)
 	{ cat $(CONV_INPUTS) && printf '%s\n' '$(GEN_FLAGS)' '$(GEN_LDFLAGS)' && $(LLVM_CLANG) --version | head -1; } | shasum -a 256 | cut -c1-16 > $@.tmp \
-	    && mv $@.tmp $@
+	    && test -s $@.tmp && { cmp -s $@.tmp $@ && rm $@.tmp || mv $@.tmp $@; }
 
 GEN_SRC = $(sort $(wildcard $(GEN_DIR)/code_*.c)) $(GEN_DIR)/tables.c
 GEN_OBJ = $(patsubst %.c,$(BUILD)/%.o,$(GEN_SRC))
@@ -71,15 +83,19 @@ $(BUILD)/$(GEN_DIR)/%.o: $(GEN_DIR)/%.c $(W32)/runtime/cpu32.h $(W32)/runtime/ta
 
 # Direct3D 9 runs on Metal: d3d9_metal.m (device, resources, presentation), d3d9_shader.c (shader bytecode -> MSL),
 # d3d9_ffp.c (fixed-function pipeline -> MSL), d3d9_enhance.m (ambient occlusion and contact shadows, rt_enh.h),
-# d3d9_nrd.mm (the NVIDIA NRD denoiser of the global illumination, nrd.mk)
+# d3d9_nrd.mm (the NVIDIA NRD denoiser of the global illumination, nrd.mk), d3d9_mtsr.mm (MTSR temporal super
+# resolution, the Anti-Aliasing settings MTSR ..., from the MTSR package in MTSR_DIR)
+ifeq ($(strip $(MTSR_DIR)),)
+$(error MTSR_DIR is not set: the game project's Makefile names the MTSR package folder)
+endif
 W32_RT_C ?= rt32.c convert32.c imports.c kernel32.c crt.c user32.c misc.c registry.c com32.c dinput8.c steam32.c wmvcore.c xaudio2_9.c fmodex.c dshow.c d3dx9.c \
             d3d9_shader.c d3d9_ffp.c
 W32_RT_M ?= cocoa32.m d3d9_metal.m d3d9_enhance.m
-W32_RT_MM ?= d3d9_nrd.mm
+W32_RT_MM ?= d3d9_nrd.mm d3d9_mtsr.mm
 include $(W32)/ffmpeg.mk
 include $(W32)/nrd.mk
 RT_OBJ   = $(BUILD)/w32/translate32.o $(patsubst %.c,$(BUILD)/w32/%.o,$(W32_RT_C)) $(patsubst %.m,$(BUILD)/w32/%.o,$(W32_RT_M)) \
-           $(patsubst %.mm,$(BUILD)/w32/%.o,$(W32_RT_MM))
+           $(patsubst %.mm,$(BUILD)/w32/%.o,$(W32_RT_MM)) $(BUILD)/w32/MTSR.o
 # GAME_SRC may have Objective-C files (.m): they are compiled with ARC, as the runtime's
 GAME_OBJ = $(patsubst %.c,$(BUILD)/game/%.o,$(filter %.c,$(GAME_SRC))) $(patsubst %.m,$(BUILD)/game/%.o,$(filter %.m,$(GAME_SRC)))
 $(BUILD)/w32/%.o: $(W32)/runtime/%.c $(W32_HDR)
@@ -100,6 +116,26 @@ $(BUILD)/w32/%.o: $(W32)/runtime/%.m $(W32_HDR)
 $(BUILD)/w32/%.o: $(W32)/runtime/%.mm $(W32_HDR) $(NRD_MSL) $(NRD_LIBS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -std=c++17 -fobjc-arc $(NRD_INC) -c $< -o $@
+# MTSR (C++23, as its build.sh): MTSR.mm embeds MTSR.metal (#embed). The app has the precompiled shaders of the
+# package, lib/MTSR.metallib (MTSR_LIB, rule 1 of the package's INTEGRATION.md), in Contents/Resources: d3d9_mtsr.mm
+# names that file, so the app does not compile the shaders at startup. MTSR refuses a library that is not from its
+# MTSR.metal (the kernel mtsr_abi_<n>), so MTSR_CHECK stops the build for such a library.
+MTSR_CXXFLAGS = -std=c++23 -fobjc-arc -O2 -I$(MTSR_DIR)/include
+MTSR_LIB = $(MTSR_DIR)/lib/MTSR.metallib
+MTSR_CHECK = $(BUILD)/mtsr_lib.ok
+$(MTSR_CHECK): $(MTSR_LIB) $(MTSR_DIR)/src/MTSR.metal
+	@mkdir -p $(dir $@)
+	@abi="$$(sed -n 's/^kernel void \(mtsr_abi_[A-Za-z0-9_]*\).*/\1/p' $(MTSR_DIR)/src/MTSR.metal)" && \
+	    test -n "$$abi" || { echo "$(MTSR_DIR)/src/MTSR.metal has no mtsr_abi kernel"; exit 1; }; \
+	    xcrun metal-nm $(MTSR_LIB) | grep -q " T $$abi$$" || \
+	    { echo "$(MTSR_LIB) is not built from $(MTSR_DIR)/src/MTSR.metal (no $$abi): run $(MTSR_DIR)/build.sh"; exit 1; }
+	touch $@
+$(BUILD)/w32/MTSR.o: $(MTSR_DIR)/src/MTSR.mm $(MTSR_DIR)/src/MTSR.metal $(MTSR_DIR)/include/MTSR.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(MTSR_CXXFLAGS) -c $< -o $@
+$(BUILD)/w32/d3d9_mtsr.o: $(W32)/runtime/d3d9_mtsr.mm $(W32_HDR) $(MTSR_DIR)/include/MTSR.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(MTSR_CXXFLAGS) -c $< -o $@
 $(BUILD)/game/%.o: %.c $(W32_HDR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -117,8 +153,12 @@ POSTLINK ?=
 $(BUILD)/$(APP_NAME): $(RT_OBJ) $(GAME_OBJ) $(FFMPEG_STAMP)
 	$(CC) $(ARCH) -mmacosx-version-min=$(MACOS_MIN) -Wl,-rpath,@executable_path/../Frameworks $(RT_OBJ) $(GAME_OBJ) $(FFMPEG_LIBS) $(NRD_LIBS) $(CAPSTONE_LIB) $(FRAMEWORKS) $(LDLIBS) -lc++ -o $@
 	$(POSTLINK)
-$(BUILD)/game.bundle: $(GEN_OBJ) $(BUILD)/$(APP_NAME) $(W32)/gen_lib/libSystem.tbd
-	$(LLVM_LLD) $(GEN_LDFLAGS) -bundle_loader $(BUILD)/$(APP_NAME) $(GEN_OBJ) $(W32)/gen_lib/libSystem.tbd -o $@
+# The objects and the link are in a second make (gen-link): it reads the list of the code files (GEN_SRC) after the
+# translation of this make.
+$(BUILD)/game.bundle: $(GEN_STAMP) $(BUILD)/$(APP_NAME) $(W32)/gen_lib/libSystem.tbd $(LLVM_BIN)
+	$(MAKE) -f $(firstword $(MAKEFILE_LIST)) gen-link
+gen-link: $(GEN_OBJ)
+	$(LLVM_LLD) $(GEN_LDFLAGS) -bundle_loader $(BUILD)/$(APP_NAME) $(GEN_OBJ) $(W32)/gen_lib/libSystem.tbd -o $(BUILD)/game.bundle
 bundle: $(BUILD)/game.bundle
 boot: $(BUILD)/$(APP_NAME)
 runtime: $(RT_OBJ) $(GAME_OBJ)
@@ -161,12 +201,34 @@ APP_LICENSES = --resource "$(W32)/../LICENSE=licenses/Recomp-Framework-MIT.txt" 
                --resource "$(NRD_BUILD)/_deps/shadermake-src/LICENSE.txt=licenses/NVIDIA-ShaderMake-MIT.txt" \
                --resource "$(NRD_BUILD)/_deps/mathlib-src/LICENSE.txt=licenses/NVIDIA-MathLib-MIT.txt" \
                --resource "$(NRD_BUILD)/_deps/sse2neon-src/LICENSE=licenses/sse2neon-MIT.txt"
-app: $(BUILD)/$(APP_NAME) $(FFMPEG_STAMP) $(BUILD)/conv_id $(BUILD)/provided.txt $(BUILD)/conv_cflags $(BUILD)/conv_ldflags $(LLVM_BIN)
+app: $(BUILD)/$(APP_NAME) $(FFMPEG_STAMP) $(BUILD)/conv_id $(BUILD)/provided.txt $(BUILD)/conv_cflags $(BUILD)/conv_ldflags $(LLVM_BIN) $(MTSR_CHECK)
 	$(PYTHON) $(FW)/tools/make_app.py $(BUILD)/$(APP_NAME) $(GAME_EXE) "$(BUILD)/$(APP_FILE).app" --name "$(APP_NAME)" \
 	    --display-name "$(APP_DISPLAY)" --short-name "$(APP_SHORT)" --bundle-id $(BUNDLE_ID) --category $(APP_CATEGORY) \
-	    --min-macos $(MACOS_MIN) $(CONV_RES) $(APP_LICENSES) $$(for f in $(FFMPEG_OUT)/bundle/*.dylib; do printf -- '--lib %s ' "$$f"; done) --no-vulkan $(if $(APP_ICON),--icon "$(APP_ICON)") $(APP_FLAGS)
+	    --min-macos $(MACOS_MIN) $(CONV_RES) --resource "$(MTSR_LIB)=MTSR.metallib" $(APP_LICENSES) $$(for f in $(FFMPEG_OUT)/bundle/*.dylib; do printf -- '--lib %s ' "$$f"; done) --no-vulkan $(if $(APP_ICON),--icon "$(APP_ICON)") $(APP_FLAGS)
+
+# ---- tests (make test) ----
+# test-shaders: translates each Direct3D 9 shader of the game to Metal Shading Language and compiles it with Metal
+#   (tests/d3d9_shader_test.m). SHADER_DIR, set by the game project, is the folder of the game's .vso and .pso files.
+# test-translators: the translator in C (convert/translate32.c, the one that the app runs) and the translator in
+#   Python (tools/recomp_w32.py, with the capstone package of the version in capstone.mk) must write the same files
+#   for the game.
+SHADER_DIR ?=
+$(BUILD)/d3d9_shader_test: $(W32)/tests/d3d9_shader_test.m $(W32)/runtime/d3d9_shader.c $(W32_HDR)
+	@mkdir -p $(dir $@)
+	$(CC) -O1 $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(RT_WARN) -fobjc-arc $(W32_INC) $(W32)/tests/d3d9_shader_test.m \
+	    $(W32)/runtime/d3d9_shader.c -framework Metal -framework Foundation -o $@
+test-shaders: $(BUILD)/d3d9_shader_test
+	@test -n "$(SHADER_DIR)" && ls "$(SHADER_DIR)"/*.[vp]so > /dev/null 2>&1 || \
+	    { echo "SHADER_DIR ($(SHADER_DIR)) has no .vso or .pso files: set it to the shader folder of the game"; exit 1; }
+	$(BUILD)/d3d9_shader_test "$(SHADER_DIR)"/*.[vp]so
+test-translators: $(TRANSLATE) $(BUILD)/provided.txt
+	$(TRANSLATE) $(GAME_EXE) $(BUILD)/test-gen-c $(TRANSLATE_OPTS)
+	$(PYTHON) $(W32)/tools/recomp_w32.py $(GAME_EXE) $(BUILD)/test-gen-py $(TRANSLATE_OPTS)
+	diff -r $(BUILD)/test-gen-c $(BUILD)/test-gen-py
+	@echo "the two translators wrote the same files"
+test: test-shaders test-translators
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: gen boot bundle runtime app clean
+.PHONY: gen gen-link boot bundle runtime app test test-shaders test-translators clean

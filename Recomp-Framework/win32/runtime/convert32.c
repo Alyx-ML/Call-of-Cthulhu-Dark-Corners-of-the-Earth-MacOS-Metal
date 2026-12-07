@@ -21,7 +21,8 @@
 extern char **environ;
 
 #define PATH_LEN 2048
-// A compile of one file takes a few seconds; a process that runs this long has stopped working.
+// A compile of one file takes a few seconds; a process that runs this long has stopped working. The time is that of
+// CLOCK_UPTIME_RAW, which does not count the time that the Mac sleeps.
 #define PROCESS_TIMEOUT_S 600
 // The memory of one compile process, for the number of processes. The largest file of Call of Cthulhu (3.3 MB of C)
 // needs 355 MB (maximum resident set size).
@@ -118,7 +119,7 @@ typedef struct {
     char log[PATH_LEN];   // stdout and stderr of the process
     const char *name;     // for the error message
     pid_t pid;
-    time_t start;
+    uint64_t start;       // clock_gettime_nsec_np(CLOCK_UPTIME_RAW) at the start of the process
 } Job;
 
 typedef struct {
@@ -149,7 +150,7 @@ static int spawn_job(Job *j, char *why, size_t n) {
     int r = posix_spawn(&j->pid, j->args.v[0], &fa, NULL, j->args.v, environ);
     posix_spawn_file_actions_destroy(&fa);
     if (r != 0) { j->pid = 0; snprintf(why, n, "%s cannot start: %s", j->args.v[0], strerror(r)); return 0; }
-    j->start = time(NULL);
+    j->start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     return 1;
 }
 
@@ -208,9 +209,9 @@ static int run_jobs(Job *jobs, size_t njobs, size_t maxpar, Range rg, char *why,
             progress(c, rg.lo + (rg.hi - rg.lo) * (double)done / (double)njobs);
         }
         if (c->cancel && atomic_load(c->cancel)) { snprintf(why, n, "cancelled"); ok = 0; break; }
-        time_t now = time(NULL);
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         for (size_t i = 0; i < next && ok; i++)
-            if (jobs[i].pid > 0 && now - jobs[i].start > PROCESS_TIMEOUT_S) {
+            if (jobs[i].pid > 0 && now > jobs[i].start && (now - jobs[i].start) / 1000000000ull > PROCESS_TIMEOUT_S) {
                 snprintf(why, n, "%s: %s did not finish in %d minutes", jobs[i].name, jobs[i].args.v[1], PROCESS_TIMEOUT_S / 60);
                 ok = 0;
             }

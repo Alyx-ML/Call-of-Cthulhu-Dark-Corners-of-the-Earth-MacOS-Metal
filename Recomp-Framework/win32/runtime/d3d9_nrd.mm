@@ -125,7 +125,14 @@ static id<MTLTexture> new_tex(MTLPixelFormat fmt, uint32_t w, uint32_t h, const 
 static id<MTLComputePipelineState> compile(const NrdMsl& m, const char* fn, MTLSize* tg) {
     MTLCompileOptions* o = [MTLCompileOptions new];
     o.languageVersion = MTLLanguageVersion3_0;
+    // no unsafe floating-point optimizations, and the precise math functions (what fastMathEnabled = NO set before
+    // macOS 15 deprecated it)
+#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 150000
+    o.mathMode = MTLMathModeSafe;
+    o.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+#else
     o.fastMathEnabled = NO;
+#endif
     NSError* err = nil;
     id<MTLLibrary> lib = [S.dev newLibraryWithSource:@(m.msl) options:o error:&err];
     if (!lib) rt_fatal("[d3d9] NRD: the Metal shader of %s did not compile: %s", m.id, err.localizedDescription.UTF8String);

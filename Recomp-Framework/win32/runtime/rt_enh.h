@@ -32,7 +32,9 @@ typedef struct RtEnh {
     int32_t fov;       // game project: the field of view of the player camera (0 = the game's; the game project gives
                        //    the steps)
     int32_t aa;        // 0: off; 1: MetalFX temporal anti-aliasing of the 3D scene; 2..4: the 3D scene at a lower resolution,
-                       //    MetalFX temporal upscaling to the back buffer: Quality (1.5x), Balanced (1.7x), Performance (2x)
+                       //    MetalFX temporal upscaling to the back buffer: Quality (1.5x), Balanced (1.7x), Performance (2x);
+                       //    5..8: the same four with MTSR (d3d9_mtsr.h) in place of MetalFX: Native, Quality, Balanced,
+                       //    Performance. RT_ENH_AA_MODE gives the mode (0..4) and RT_ENH_AA_IS_MTSR the upscaler.
     int32_t sanity;    // game project: the intensity of the game's visual sanity effects (0 = the game's; the game
                        //    project gives the steps)
     int32_t hrtf;      // 0: 3D sounds with balance panning; 1: 3D sounds through the head-related transfer function (HRTF)
@@ -58,9 +60,13 @@ typedef struct RtEnh {
                                320, 340, 380, 420, 460, 500, 540, 580, 610, 640}
 #define RT_ENH_HDR_PAPERS 21
 #define RT_ENH_HDR_DEFAULT 10
-// The upscaling factor (back buffer size / scene size) of each value of aa.
+// The upscaling factor (back buffer size / scene size) of each mode of aa (RT_ENH_AA_MODE: 0 off, 1 native,
+// 2..4 Quality, Balanced, Performance).
 #define RT_ENH_AA_SCALES {1.0f, 1.0f, 1.5f, 1.7f, 2.0f}
-#define RT_ENH_AA_MAX 4
+#define RT_ENH_AA_MODES 5
+#define RT_ENH_AA_MAX 8
+#define RT_ENH_AA_IS_MTSR(aa) ((aa) >= RT_ENH_AA_MODES)
+#define RT_ENH_AA_MODE(aa) (RT_ENH_AA_IS_MTSR(aa) ? (aa) - (RT_ENH_AA_MODES - 1) : (aa))
 // macOS gives the brightness of the screen only as EDR headroom, a factor of the current SDR white. The runtime takes
 // the peak of the screen as 100 nits x the potential EDR headroom (16 on a Liquid Retina XDR display: 1600 nits, its
 // HDR peak), so SDR white is approximately 100 nits x potential headroom / current headroom. The runtime converts
@@ -149,14 +155,18 @@ int d3d9_enh_scene(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> co
 // Dual Kawase bloom (level 1..3, 0 = off) of the scene in color: render passes on cb that add the bloom to color in
 // place. Returns 1 when color was changed.
 int d3d9_enh_bloom(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> color, int level);
-// MetalFX temporal anti-aliasing and upscaling of the scene in color (with its depth buffer): the output of MetalFX at
-// the size of out is copied into out (out can be color: anti-aliasing at the same size). out has the format of color
-// and is at least as large. reproj: the rows of inverse(this frame's view-projection) x the last frame's view-projection
-// (row vectors), or NULL when the motion of the camera is not known (zero motion). jx, jy: the sub-pixel offset of this
-// frame's scene draws in pixels of color (y down). reset: the history of MetalFX starts again. Returns 1 when out was
-// changed, 0 when color is multisampled or depth has another size (no change).
+// Releases the MetalFX scaler (metalfx 1) and the MTSR upscaler (mtsr 1) with their textures: the renderer calls it
+// when the Anti-Aliasing setting no longer uses them. The next d3d9_enh_taa makes what it needs again.
+void d3d9_enh_taa_release(int metalfx, int mtsr);
+// Temporal anti-aliasing and upscaling of the scene in color (with its depth buffer), with MetalFX (tsr 0) or MTSR
+// (tsr 1): the output at the size of out is copied into out (out can be color: anti-aliasing at the same size). out
+// has the format of color and is at least as large. reproj: the rows of inverse(this frame's view-projection) x the
+// last frame's view-projection (row vectors), or NULL when the motion of the camera is not known (zero motion). jx, jy:
+// the sub-pixel offset of this frame's scene draws in pixels of color (y down). reset: the history starts again. zn,
+// zf: the near and far planes of the camera (MTSR). Returns 1 when out was changed, 0 when color is multisampled or
+// depth has another size (no change).
 int d3d9_enh_taa(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> out,
-                 const float *reproj, float jx, float jy, int reset);
+                 const float *reproj, float jx, float jy, int reset, int tsr, float zn, float zf);
 // The depth (and the stencil) of src at the size of dst, written into all of dst (the nearest pixel of src). src and dst
 // have the same depth format.
 void d3d9_enh_depth_up(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst);

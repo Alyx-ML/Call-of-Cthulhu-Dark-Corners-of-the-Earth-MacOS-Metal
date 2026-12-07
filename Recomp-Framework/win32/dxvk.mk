@@ -1,6 +1,8 @@
 # DXVK (third_party/dxvk, a git submodule) built natively for macOS as the d3d9 backend of the win32 target:
 # Direct3D 9 -> Vulkan -> Metal (KosmicKrisp). For testing and prototyping recompiled D3D9 games; the bridge is
-# runtime/d3d9_bridge.cpp. Included by win32.mk; `make dxvk` builds $(BUILD)/dxvk/libdxvk_d3d9.dylib.
+# runtime/d3d9_bridge.cpp. win32.mk does not include this file: the win32 target runs Direct3D 9 on Metal
+# (runtime/d3d9_metal.m). A project that uses the bridge includes this file; `make dxvk` then builds
+# $(BUILD)/dxvk/libdxvk_d3d9.dylib.
 DXVK_SRC   = $(W32)/../third_party/dxvk
 DXVK_BUILD = $(BUILD)/dxvk-build
 DXVK_OUT   = $(BUILD)/dxvk

@@ -16,6 +16,7 @@
 #include <libgen.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
+#include <stdarg.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -153,6 +154,20 @@ static int prepare_game(const char *dir, void (*progress)(void *ctx, double done
     return ensure_game_code(exe, progress, ctx, cancel, why, n);
 }
 
+// An error that stops the start: the text goes to the error stream (the log file of rt_log_file when the player
+// opened the app from Finder) and into an alert (rt_fatal_alert). Returns the exit status 1.
+static int start_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static int start_error(const char *fmt, ...) {
+    char msg[1800];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "%s\n", msg);
+    rt_fatal_alert(msg);
+    return 1;
+}
+
 static void print_progress(void *ctx, double done) {
     int *last = ctx, pct = (int)(done * 100);
     if (pct / 10 != *last / 10 || pct == 100) { fprintf(stderr, "setting up the game for this Mac: %d%%\n", pct); *last = pct; }
@@ -171,55 +186,53 @@ int main(int argc, char **argv) {
     // saves, settings and the registry: ~/Library/Application Support/CoCDCoTE-recomp (the launcher window writes the
     // settings file there)
     const char *home = getenv("HOME");
-    if (!home || !*home) { fprintf(stderr, "HOME is not set\n"); return 1; }
+    if (!home || !*home) return start_error("HOME is not set");
     snprintf(rt_data_dir, sizeof rt_data_dir, "%s/Library/Application Support/CoCDCoTE-recomp", home);
-    if (mkdir(rt_data_dir, 0755) != 0 && errno != EEXIST) { fprintf(stderr, "can't create %s: %s\n", rt_data_dir, strerror(errno)); return 1; }
+    if (mkdir(rt_data_dir, 0755) != 0 && errno != EEXIST) return start_error("can't create %s: %s", rt_data_dir, strerror(errno));
+    rt_log_file("game.log");
 
     // the game folder
     const char *game = NULL;
     static char chosen[1024];
     if (argc >= 3 && is_game_dir(argv[2])) game = argv[2];
-    else if (argc >= 3) { fprintf(stderr, "%s is not the game folder: it has no Engine/CoCMainWin32.exe\n", argv[2]); return 1; }
+    else if (argc >= 3) return start_error("%s is not the game folder: it has no Engine/CoCMainWin32.exe", argv[2]);
     else if (getenv("COCDCOTE_GAME_DIR")) {
         game = getenv("COCDCOTE_GAME_DIR");
-        if (!is_game_dir(game)) { fprintf(stderr, "COCDCOTE_GAME_DIR=%s has no Engine/CoCMainWin32.exe\n", game); return 1; }
+        if (!is_game_dir(game)) return start_error("COCDCOTE_GAME_DIR=%s has no Engine/CoCMainWin32.exe", game);
     }
     else if (!rt_headless) {
         if (!coc_launcher_run(NULL, game_problem, prepare_game, chosen, sizeof chosen)) return 0;   // the window was closed
         game = chosen;
     }
     if (!game) {
-        fprintf(stderr, "The game folder was not found. Start the app with the folder that contains Engine/CoCMainWin32.exe:\n"
-                        "  \"Call of Cthulhu DCoTE.app/Contents/MacOS/CoCDCoTE\" CoCMainWin32.exe <game folder>\n"
-                        "or set COCDCOTE_GAME_DIR to that folder.\n");
-        return 1;
+        return start_error("The game folder was not found. Start the app with the folder that contains Engine/CoCMainWin32.exe:\n"
+                           "  \"Call of Cthulhu DCoTE.app/Contents/MacOS/CoCDCoTE\" CoCMainWin32.exe <game folder>\n"
+                           "or set COCDCOTE_GAME_DIR to that folder.");
     }
     char root[1024];
-    if (!realpath(game, root)) { fprintf(stderr, "%s: %s\n", game, strerror(errno)); return 1; }
+    if (!realpath(game, root)) return start_error("%s: %s", game, strerror(errno));
     snprintf(rt_game_dir, sizeof rt_game_dir, "%s/Engine", root);
-    if (chdir(rt_game_dir) != 0) { fprintf(stderr, "can't enter %s: %s\n", rt_game_dir, strerror(errno)); return 1; }
+    if (chdir(rt_game_dir) != 0) return start_error("can't enter %s: %s", rt_game_dir, strerror(errno));
 
     // the supported executable only: the runtime loads it from the game folder
     char image[2048], hex[65];
     int r = snprintf(image, sizeof image, "%s/%s", rt_game_dir, rt_game.exe);
-    if (r <= 0 || (size_t)r >= sizeof image) { fprintf(stderr, "the game folder path is too long\n"); return 1; }
-    if (!sha256_file(image, hex)) { fprintf(stderr, "can't read %s: %s\n", image, strerror(errno)); return 1; }
+    if (r <= 0 || (size_t)r >= sizeof image) return start_error("the game folder path is too long");
+    if (!sha256_file(image, hex)) return start_error("can't read %s: %s", image, strerror(errno));
     if (strcmp(hex, EXE_SHA256) != 0) {
-        fprintf(stderr, "Unsupported CoCMainWin32.exe (SHA-256 %s). This build supports only the GOG release "
-                        "(SHA-256 " EXE_SHA256 ").\n", hex);
-        return 1;
+        return start_error("Unsupported CoCMainWin32.exe (SHA-256 %s). This build supports only the GOG release "
+                           "(SHA-256 " EXE_SHA256 ").", hex);
     }
 
     // the converted game code (the launcher window made it after Play; else it is made here)
     char id[17], bundle[2048], why[1400];
     int last = -10;
     if (!ensure_game_code(image, print_progress, &last, NULL, why, sizeof why)) {
-        fprintf(stderr, "The game could not be set up for this Mac: %s\n", why);
-        return 1;
+        return start_error("The game could not be set up for this Mac: %s", why);
     }
-    if (!conv_id(id, why, sizeof why)) { fprintf(stderr, "can't read the conversion ID: %s\n", why); return 1; }
-    if (!bundle_path(id, bundle, sizeof bundle)) { fprintf(stderr, "the data folder path is too long\n"); return 1; }
-    if (!rt_load_game(bundle, why, sizeof why)) { fprintf(stderr, "can't load the game code %s: %s\n", bundle, why); return 1; }
+    if (!conv_id(id, why, sizeof why)) return start_error("can't read the conversion ID: %s", why);
+    if (!bundle_path(id, bundle, sizeof bundle)) return start_error("the data folder path is too long");
+    if (!rt_load_game(bundle, why, sizeof why)) return start_error("can't load the game code %s: %s", bundle, why);
 
     snprintf(rt_cmdline, sizeof rt_cmdline, "\"%s\\%s\"", rt_game.win_dir, rt_game.exe);
 
@@ -235,7 +248,7 @@ int main(int argc, char **argv) {
     // Values already in the registry are kept. AdapterName and Language stay unset: the game reads "" and "English".
     int sw = 0, sh = 0;
     rt_cocoa_screen_size(&sw, &sh);
-    if (sw <= 0 || sh <= 0) { fprintf(stderr, "can't read the main display's size\n"); return 1; }
+    if (sw <= 0 || sh <= 0) return start_error("can't read the main display's size");
     const struct { const char *name; uint32_t v; } dw[] = {
         {"VideoModeSet", 1}, {"ScreenWidth", (uint32_t)sw}, {"ScreenHeight", (uint32_t)sh}, {"RefreshRate", 60},
         {"Adapter", 0}, {"MultisampleMode", 0 /* D3DMULTISAMPLE_NONE */}, {"ActivateSubtitles", 1},

@@ -24,7 +24,7 @@
 #include <string.h>
 
 #define LAUNCHER_PATH_LEN 1024
-#define MAX_VALUES 8
+#define MAX_VALUES 9
 #define GAME_ICON "goggame-1189711155.ico"           // the icon of the GOG release, in the game folder
 static NSString *const DEFAULTS_GAME_DIR = @"GameFolder";   // the folder of the last Play (NSUserDefaults)
 
@@ -38,9 +38,10 @@ typedef struct setting_text {
 } setting_text;
 
 static const setting_text graphics_rows[] = {
-    { offsetof(RtEnh, aa), "Anti-Aliasing (MetalFX)",
-      "Smooths the edges. Quality, Balanced and Performance draw the 3D scene smaller and upscale it (faster).",
-      { "Off", "Native", "Quality (1.5x)", "Balanced (1.7x)", "Performance (2x)" } },
+    { offsetof(RtEnh, aa), "Anti-Aliasing",
+      "Smooths the edges with MetalFX or MTSR. Quality, Balanced and Performance draw the 3D scene smaller and upscale it (faster).",
+      { "Off", "MetalFX Native", "MetalFX Quality (1.5x)", "MetalFX Balanced (1.7x)", "MetalFX Performance (2x)",
+        "MTSR Native", "MTSR Quality (1.5x)", "MTSR Balanced (1.7x)", "MTSR Performance (2x)" } },
     { offsetof(RtEnh, gi), "Global Illumination (RTGI)", "Light that bounces from lit surfaces into the shadows.",
       { "Off", "Low", "Medium", "High" } },
     { offsetof(RtEnh, ao), "Ambient Occlusion", "Darker corners and contact areas.", { "Off", "Low", "Medium", "High" } },

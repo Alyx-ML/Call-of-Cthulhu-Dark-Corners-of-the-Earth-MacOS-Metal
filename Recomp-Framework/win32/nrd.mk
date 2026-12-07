@@ -1,5 +1,6 @@
-# NVIDIA Real-time Denoisers (NRD, third_party/nrd: NVIDIA-RTX/NRD at a fixed commit, not changed), built as a static
-# library for the global illumination denoiser (runtime/d3d9_nrd.mm, REBLUR_DIFFUSE). Included by win32.mk.
+# NVIDIA Real-time Denoisers (NRD 4.18.0, third_party/nrd: commit NRD_COMMIT of https://github.com/NVIDIA-RTX/NRD, not
+# changed, not in the repository), built as a static library for the global illumination denoiser
+# (runtime/d3d9_nrd.mm, REBLUR_DIFFUSE). Included by win32.mk.
 #
 # The NRD build (CMake) downloads its own dependencies (NVIDIA-RTX/ShaderMake, NVIDIA-RTX/MathLib, sse2neon). It
 # embeds no shaders and runs no shader compiler. tools/nrd_dump.cpp writes the shader identifiers of the
@@ -7,9 +8,10 @@
 # Language with SPIRV-Cross (and compiles runtime/nrd_glue.hlsl the same way). The result is $(NRD_OUT)/nrd_msl.h,
 # which d3d9_nrd.mm compiles into the runtime.
 #
-# Tools: CMake, Slang (slangc; install.sh downloads a fixed release) and SPIRV-Cross.
+# Tools: CMake, Slang (slangc of the Slang release 2026.18.3) and SPIRV-Cross.
 # `make nrd` builds $(NRD_LIBS) and $(NRD_OUT)/nrd_msl.h.
 NRD_SRC     = $(W32)/../third_party/nrd
+NRD_COMMIT  = fca9486957dececb7a7d5b5646d0829c667a01cf
 NRD_BUILD   = $(BUILD)/nrd-build
 NRD_OUT     = $(BUILD)/nrd
 NRD_LIBS    = $(NRD_OUT)/libNRD.a $(NRD_BUILD)/_deps/shadermake-build/libShaderMakeBlob.a
@@ -26,7 +28,7 @@ nrd: $(NRD_LIBS) $(NRD_MSL)
 # not give to Metal, so they are off. With NRD_EMBEDS_SPIRV_SHADERS OFF and SHADERMAKE_FIND_COMPILERS OFF, the NRD
 # build does not compile shaders and does not look for a shader compiler (nrd_msl.py compiles the shaders).
 $(NRD_OUT)/libNRD.a:
-	@test -f "$(NRD_SRC)/CMakeLists.txt" || { echo "NRD is not in $(NRD_SRC) (install.sh downloads it)"; exit 1; }
+	@test -f "$(NRD_SRC)/CMakeLists.txt" || { echo "NRD is not in $(NRD_SRC): put commit $(NRD_COMMIT) of https://github.com/NVIDIA-RTX/NRD there"; exit 1; }
 	@mkdir -p "$(NRD_BUILD)" "$(NRD_OUT)"
 	$(CMAKE) -S "$(NRD_SRC)" -B "$(NRD_BUILD)" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
 	    -DCMAKE_OSX_DEPLOYMENT_TARGET=$(MACOS_MIN) -DNRD_STATIC_LIBRARY=ON -DNRD_EMBEDS_SPIRV_SHADERS=OFF \

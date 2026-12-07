@@ -39,7 +39,17 @@ void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 uint64_t rt_clock_ns(void);
 int rt_paused(void);
 void rt_pause_point(void);
+// An error that stops the program: the text goes to the error stream, the player sees it in an alert
+// (rt_fatal_alert), and the program stops (abort).
 void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
+// The log file of the app. When the error stream goes nowhere (/dev/null: the player opened the app from Finder),
+// the stream is written to <rt_data_dir>/<name>, and the file of the last start is kept as <name>.prev. A terminal or
+// a redirected error stream stays as it is. Call it after rt_data_dir is set.
+void rt_log_file(const char *name);
+// Shows the player an alert with the text of an error that stops the program, and the path of the log file when
+// rt_log_file made one. It returns when the player closes the alert. Any thread can call it. A second call does not
+// return: the first caller stops the program. Headless (rt_headless): no alert.
+void rt_fatal_alert(const char *text);
 uint32_t guest_call(CPU *c, uint32_t addr, int nargs, const uint32_t *args);   // any convention: esp restored
 uint32_t rt_host_fn(gfn f, const char *name);   // native function -> guest-callable address (stdcall/cdecl as f does)
 uint32_t rt_host_fn_ctx(void (*f)(CPU *, uintptr_t), uintptr_t ctx, const char *name);   // same, with a context value
