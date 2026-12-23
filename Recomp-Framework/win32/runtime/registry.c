@@ -64,26 +64,53 @@ static RegVal *add_val(void) {
     return v;
 }
 
+static int hex_digit(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+// A line that is not in the format of save() (a damaged or edited file) is skipped and logged, so that the game does
+// not get a value that nobody wrote. The other lines load.
 static void load(void) {
     if (loaded) return;
     loaded = 1;
     char p[1100]; reg_file(p, sizeof p);
     FILE *f = fopen(p, "r");
-    if (!f) return;
-    char line[MAXKEY + 256 + 2 * MAXDATA + 32];
-    while (fgets(line, sizeof line, f)) {
-        line[strcspn(line, "\r\n")] = 0;
-        char *k = line, *n = strchr(k, '\t'); if (!n) continue; *n++ = 0;
-        char *t = strchr(n, '\t'); if (!t) continue; *t++ = 0;
-        char *d = strchr(t, '\t'); if (!d) continue; *d++ = 0;
-        size_t hl = strlen(d);
-        if (hl % 2 || hl / 2 > MAXDATA) { rt_log("[reg] %s: skipping a malformed line for %s\\%s", p, k, n); continue; }
-        RegVal *v = add_val(); if (!v) break;
-        snprintf(v->key, sizeof v->key, "%s", k); snprintf(v->name, sizeof v->name, "%s", n);
-        v->type = (uint32_t)strtoul(t, NULL, 10); v->size = (uint32_t)(hl / 2);
-        v->data = malloc(v->size + 1);
-        for (uint32_t i = 0; i < v->size; i++) { unsigned b; sscanf(d + 2 * i, "%2x", &b); v->data[i] = (uint8_t)b; }
+    if (!f) {
+        if (errno != ENOENT) rt_log("[reg] can't read %s: %s; the registry starts empty", p, strerror(errno));
+        return;
     }
+    char line[MAXKEY + 256 + 2 * MAXDATA + 32];
+    int ln = 0;
+    while (fgets(line, sizeof line, f)) {
+        ln++;
+        size_t ll = strcspn(line, "\r\n");
+        if (!line[ll] && !feof(f)) {   // longer than any line that save() writes: skip the rest of it
+            rt_log("[reg] %s line %d is too long; the line is skipped", p, ln);
+            int ch; while ((ch = fgetc(f)) != EOF && ch != '\n') {}
+            continue;
+        }
+        line[ll] = 0;
+        char *k = line, *n = strchr(k, '\t'), *t = n ? strchr(n + 1, '\t') : NULL, *d = t ? strchr(t + 1, '\t') : NULL;
+        if (!d) { if (*line) rt_log("[reg] %s line %d does not have 4 fields; the line is skipped", p, ln); continue; }
+        *n++ = 0; *t++ = 0; *d++ = 0;
+        size_t hl = strlen(d), tl = strlen(t);
+        char *tend = NULL;
+        unsigned long type = tl ? strtoul(t, &tend, 10) : 0;
+        int ok = strlen(k) < MAXKEY && strlen(n) < sizeof vals[0].name && tl && tl <= 10 && tend && !*tend && type <= 0xFFFFFFFFul &&
+                 hl % 2 == 0 && hl / 2 <= MAXDATA;
+        for (size_t i = 0; ok && i < hl; i++) ok = hex_digit(d[i]) >= 0;
+        if (!ok) { rt_log("[reg] %s line %d (%s\\%s) is not a valid value; the line is skipped", p, ln, k, n); continue; }
+        RegVal *v = add_val();
+        if (!v) rt_fatal("[reg] out of memory while loading %s", p);
+        snprintf(v->key, sizeof v->key, "%s", k); snprintf(v->name, sizeof v->name, "%s", n);
+        v->type = (uint32_t)type; v->size = (uint32_t)(hl / 2);
+        v->data = malloc(v->size + 1);
+        if (!v->data) rt_fatal("[reg] out of memory while loading %s", p);
+        for (uint32_t i = 0; i < v->size; i++) v->data[i] = (uint8_t)(hex_digit(d[2 * i]) << 4 | hex_digit(d[2 * i + 1]));
+    }
+    if (ferror(f)) rt_log("[reg] read error in %s after line %d; the later lines are not loaded", p, ln);
     fclose(f);
 }
 static void save(void) {
@@ -153,6 +180,17 @@ void rt_registry_default(const char *key, const char *name, uint32_t type, const
     load();
     if (!find(key, name, 1)) set_value(key, name, type, data, size);
     pthread_mutex_unlock(&reg_mu);
+}
+// game projects: a value the app sets at each start (it replaces the stored value; the file is written only when the
+// value changes). 1 on success; else 0 (the value is too large, or out of memory).
+int rt_registry_set(const char *key, const char *name, uint32_t type, const void *data, uint32_t size) {
+    pthread_mutex_lock(&reg_mu);
+    load();
+    const RegVal *v = find(key, name, 1);
+    int same = v && v->type == type && v->size == size && (!size || !memcmp(v->data, data, size));
+    uint32_t r = same ? ERROR_SUCCESS : set_value(key, name, type, data, size);
+    pthread_mutex_unlock(&reg_mu);
+    return r == ERROR_SUCCESS;
 }
 
 // ---- advapi32 ----

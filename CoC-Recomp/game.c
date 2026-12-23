@@ -26,8 +26,10 @@ extern char rt_cmdline[1024];
 void rt_init(const char *image_path);
 void rt_run(void);
 void rt_registry_default(const char *key, const char *name, uint32_t type, const void *data, uint32_t size);
+int rt_registry_set(const char *key, const char *name, uint32_t type, const void *data, uint32_t size);
 void rt_cocoa_screen_size(int *w, int *h);   // cocoa32.m: the main screen in points
 void coc_enh_init(void);                     // enhance.c: the enhancement settings (rt_enh.h)
+void coc_pad_start(void);                    // pad.c: gamepad input (SDL3), started on the main thread
 
 static int is_game_dir(const char *dir) {
     char p[2048];
@@ -238,6 +240,7 @@ int main(int argc, char **argv) {
 
     rt_init(image);
     coc_enh_init();
+    coc_pad_start();   // main() runs on the main thread; rt_run starts the game thread
     static const char key[] = "HKEY_CURRENT_USER\\Software\\Bethesda Softworks\\Call Of Cthulhu DCoTE\\Settings";
     // the value GOG's installer writes (goggame-1189711155.script, registryKey2)
     static const char exe_name[] = "CoCMainWin32.exe";
@@ -245,16 +248,22 @@ int main(int argc, char **argv) {
     // The video settings CoCDCoTELauncher.exe writes. The game exits ("Please start the launcher app manually")
     // until VideoModeSet is nonzero, and creates its device from ScreenWidth/ScreenHeight/RefreshRate. The mode is
     // the main display's: the Metal Direct3D 9 adapter lists that size (in points, from the same function) at 60 Hz.
-    // Values already in the registry are kept. AdapterName and Language stay unset: the game reads "" and "English".
+    // ScreenWidth and ScreenHeight are set at each start: the game has no resolution setting of its own (only
+    // CoCDCoTELauncher.exe sets them, and the app does not run it), so a size of an earlier start on another display
+    // would stay, with a wrong aspect ratio and too many or too few pixels. The other values are set only when they
+    // are not in the registry. AdapterName and Language stay unset: the game reads "" and "English".
     int sw = 0, sh = 0;
     rt_cocoa_screen_size(&sw, &sh);
     if (sw <= 0 || sh <= 0) return start_error("can't read the main display's size");
-    const struct { const char *name; uint32_t v; } dw[] = {
-        {"VideoModeSet", 1}, {"ScreenWidth", (uint32_t)sw}, {"ScreenHeight", (uint32_t)sh}, {"RefreshRate", 60},
-        {"Adapter", 0}, {"MultisampleMode", 0 /* D3DMULTISAMPLE_NONE */}, {"ActivateSubtitles", 1},
+    const struct { const char *name; uint32_t v; int each_start; } dw[] = {
+        {"VideoModeSet", 1, 0}, {"ScreenWidth", (uint32_t)sw, 1}, {"ScreenHeight", (uint32_t)sh, 1}, {"RefreshRate", 60, 0},
+        {"Adapter", 0, 0}, {"MultisampleMode", 0 /* D3DMULTISAMPLE_NONE */, 0}, {"ActivateSubtitles", 1, 0},
     };
-    for (size_t i = 0; i < sizeof dw / sizeof dw[0]; i++)
-        rt_registry_default(key, dw[i].name, 4 /* REG_DWORD */, &dw[i].v, 4);
+    for (size_t i = 0; i < sizeof dw / sizeof dw[0]; i++) {
+        if (!dw[i].each_start) rt_registry_default(key, dw[i].name, 4 /* REG_DWORD */, &dw[i].v, 4);
+        else if (!rt_registry_set(key, dw[i].name, 4 /* REG_DWORD */, &dw[i].v, 4))
+            return start_error("can't set %s in the registry of the game (out of memory)", dw[i].name);
+    }
     rt_run();
     return 0;
 }

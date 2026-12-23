@@ -1235,3 +1235,38 @@ When the Anti-Aliasing setting changes, the renderer releases the scaler that th
 - Headless run with MetalFX Quality to frame 4200: scene 1200 x 750, texture LOD bias -1.6 (as before), no error.
 - A start error with the error stream at `/dev/null` wrote `game.log`; a second start kept the first file as `game.log.prev`. With a redirected stream, the message went to that stream.
 - Not verified: the image on the screen (no screenshots); the alert on the screen (the test runs are headless); a change of the Anti-Aliasing setting during a run (the release of a scaler); a camera cut during a run (no cut occurred in the test runs); a start on macOS 26.
+
+## 2026-12-23: Corrections after the second code audit
+
+An audit of the code on 2026-12-23 found four problems. This section records the corrections.
+
+### The screen size at each start
+
+- Before: `game.c` set ScreenWidth and ScreenHeight only when the registry did not have them. The game has no resolution setting of its own: only `CoCDCoTELauncher.exe` writes these values, and the app does not run it. So the size of an earlier start on another display stayed. A headless run with a stored 2560 x 1440 on the 1800 x 1125 display made a 2560 x 1440 device (aspect ratio 1.7778).
+- Now: `game.c` sets the two values from the main display at each start (`rt_registry_set`, new in `registry.c`). `registry.txt` is written only when a value changes. The other video values (VideoModeSet, RefreshRate, Adapter, MultisampleMode, ActivateSubtitles) are set only when they are not in the registry, as before.
+
+### Gamepad: SDL on the main thread
+
+- Before: `pad.c` started SDL (`SDL_Init`) and read the gamepad on the game thread. `SDL_init.h` says that `SDL_Init` should be called only on the main thread. The IOKit code of SDL 3.4 (`SDL_iokitjoystick.c`: `ConfigHIDManager`, `DARWIN_JoystickDetect`) adds the HID manager to the run loop of the thread that starts SDL, and runs that run loop in `SDL_UpdateGamepads`. So all SDL calls must be on one thread.
+- Now: `coc_pad_start` starts SDL on the main thread. `main()` in `game.c` calls it before `rt_run` starts the game thread. A timer on the main queue (`pad_tick`) calls `SDL_UpdateGamepads` every 4 ms while a gamepad is connected, and every second while none is. It copies the axes and the buttons under a lock. The game thread (`coc_pad_poll`) makes keys and mouse movement from the copy and calls no SDL function. `coc_pad_start` stops the app with an error if it does not run on the main thread.
+- `coc_pad_start` sets `SDL_HINT_NO_SIGNAL_HANDLERS`. Without it, SDL catches SIGINT and SIGTERM and makes them a quit event that the app does not read (`SDL_quit.c`), and the app does not stop on these signals. The first run of the new test found this: the app did not stop on SIGTERM. By the SDL source, the version before this change had the same problem after the first keyboard read of the game (not tested).
+
+### registry.txt: damaged lines
+
+- Before: `load()` did not check the result of `malloc`. `sscanf("%2x")` with a character that is not hexadecimal left a byte with no value. A type that was not a number became 0.
+- Now: `load()` skips a line that is not in the format of `save()` and logs it with its line number. These lines are skipped: fewer than 4 fields; a key or a name that is too long; a type that is not a 32-bit number; data with an odd length, more than 4096 bytes or a character that is not hexadecimal; a line longer than any line that `save()` writes. A read error is logged. Out of memory stops the app with an error (`rt_fatal`). With no file, the registry starts empty, as before. A file that cannot be read for a different reason is logged.
+
+### Test of the first start
+
+- `make test` also runs `test-setup` (the Makefile of the game project). It starts the app two times, headless and muted, with a new empty home folder (`build/test-home.XXXXXX`, about 15 MB; the test deletes nothing, and `make clean` deletes the `build` folder).
+- Start 1 must set up the game code from the game folder (`convert.log`: "convert: made", and `Converted/<conversion ID>/game.bundle`) and create the Direct3D device.
+- Before start 2, the test writes the screen size 1000 x 700 and a line with data that is not hexadecimal to `registry.txt`, and a line that is not a setting to `Enhancements.cfg`. Start 2 must not set up the game again, must log the two damaged lines, and must create the device with the size of the main display. The size in `registry.txt` must be the same as the size of the device.
+- Each start must stop within 10 seconds of SIGTERM. Otherwise the test stops it with SIGKILL and fails.
+
+### Verification
+
+- `make -j8 app`: no compiler warning. The two known tool warnings remain (the Homebrew SDL3 is built for macOS 27.2; `strip` invalidates the signature before the build signs the app). The conversion ID did not change (`3b8827f3e7e8a802`): `registry.c`, `game.c` and `pad.c` are not inputs of the conversion.
+- A syntax check of `pad.c`, `game.c` and `registry.c` with `-Wall -Wextra -Wshadow`: no warning.
+- `make test` (30.5 s): 119 shaders found, 112 unique shaders compiled; the two translators wrote the same files; `test-setup` passed. Start 2 created the device at 1800 x 1125 (stored: 1000 x 700), and `registry.txt` then had 1800 x 1125. It logged and skipped registry line 9 and `Enhancements.cfg` line 1. Both starts stopped on SIGTERM.
+- Both starts logged "[pad] SDL 3.4.20 gamepad support started" before the game made its window.
+- Not verified: a gamepad and the connection of a gamepad during a run (no gamepad was connected); that `test-setup` fails with the code before these corrections (the test did not run with that code); a start on macOS 26.

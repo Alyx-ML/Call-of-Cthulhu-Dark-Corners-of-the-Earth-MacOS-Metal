@@ -41,3 +41,51 @@ dev-bundle: $(BUILD)/game.bundle $(BUILD)/conv_id
 	d="$(DEV_DATA)/Converted/$$(cat $(BUILD)/conv_id)" && mkdir -p "$$d" && \
 	    cp $(BUILD)/game.bundle "$$d/game.bundle.tmp" && mv "$$d/game.bundle.tmp" "$$d/game.bundle"
 .PHONY: dev-bundle
+
+# test-setup: the first start of a player and a later start, headless and muted, with an empty data folder. Each run
+# makes a new home folder for these starts (build/test-home.XXXXXX, named in build/test-home.txt); the development
+# data folder is not used, and the test deletes nothing.
+#   1. The app sets up the game code from the game folder (convert.log: "convert: made"), loads it and creates
+#      the Direct3D device ("[d3d9] device on").
+#   2. The next start uses that game code. Before it, registry.txt gets the screen size of another display
+#      (1000 x 700) and a line that is not a valid value, and Enhancements.cfg gets a line that is not a setting.
+#      The app must set the screen size of the main display (the device and registry.txt have the same size, not
+#      1000 x 700), skip the registry line and log the setting line.
+# make test runs it after the tests of win32.mk.
+TEST_APP  = $(BUILD)/$(APP_FILE).app/Contents/MacOS/$(APP_NAME)
+TEST_WAIT = 300
+TEST_DIRS = T="$$(cat $(BUILD)/test-home.txt)" && D="$$T/Library/Application Support/CoCDCoTE-recomp"
+# $(call test_start,<log file>): starts the app and stops it with SIGTERM when the log has the device line, when the
+# app ends or after TEST_WAIT seconds; fails without the device line, and when the app does not stop in 10 seconds
+# after SIGTERM (then it gets SIGKILL)
+define test_start
+	$(TEST_DIRS) && { HOME="$$T" RT_HEADLESS=1 RT_MUTE=1 COCDCOTE_GAME_DIR="$(GAME_DIR)" "$(TEST_APP)" > "$(1)" 2>&1 & pid=$$!; \
+	    i=0; while [ $$i -lt $(TEST_WAIT) ] && ! grep -q '^\[d3d9\] device on ' "$(1)" && kill -0 $$pid 2>/dev/null; do sleep 1; i=$$((i + 1)); done; \
+	    kill $$pid 2>/dev/null; i=0; while [ $$i -lt 10 ] && kill -0 $$pid 2>/dev/null; do sleep 1; i=$$((i + 1)); done; \
+	    if kill -0 $$pid 2>/dev/null; then kill -9 $$pid; wait $$pid; echo "test-setup: the app did not stop on SIGTERM"; exit 1; fi; \
+	    wait $$pid; }; \
+	    grep -q '^\[d3d9\] device on ' "$(1)" || { echo "test-setup: $(1) has no device line"; tail -5 "$(1)"; exit 1; }
+endef
+test-setup: app
+	mktemp -d "$(CURDIR)/$(BUILD)/test-home.XXXXXX" > $(BUILD)/test-home.txt
+	$(TEST_DIRS) && mkdir -p "$$D" && echo "test-setup: the home folder of the test is $$T"
+	$(call test_start,$(BUILD)/test-setup-1.log)
+	$(TEST_DIRS) && grep -q '^convert: made ' "$$D/convert.log" && test -f "$$D/Converted/$$(cat $(BUILD)/conv_id)/game.bundle" || \
+	    { echo "test-setup: the first start did not make the game code"; exit 1; }
+	$(TEST_DIRS) && r="$$D/registry.txt" && grep -q '	ScreenWidth	4	' "$$r" && \
+	    sed -e 's/\(	ScreenWidth	4	\).*/\1e8030000/' -e 's/\(	ScreenHeight	4	\).*/\1bc020000/' "$$r" > "$$r.tmp" && \
+	    printf 'HKEY_CURRENT_USER\\Software\\Test\tBroken\t4\tzz000000\n' >> "$$r.tmp" && mv "$$r.tmp" "$$r" && \
+	    printf 'not_a_setting=1\n' > "$$D/Enhancements.cfg"
+	$(call test_start,$(BUILD)/test-setup-2.log)
+	l="$(BUILD)/test-setup-2.log" && ! grep -q '^setting up the game' "$$l" || { echo "test-setup: the second start set up the game again"; exit 1; }
+	l="$(BUILD)/test-setup-2.log" && grep -q '^\[reg\] .* is not a valid value; the line is skipped' "$$l" && \
+	    grep -q '^\[enh\] .*Enhancements.cfg line 1 is not a valid setting' "$$l" || { echo "test-setup: the damaged lines were not logged"; exit 1; }
+	$(TEST_DIRS) && le() { printf '%d' "0x$$(printf '%s' "$$1" | sed 's/\(..\)\(..\)\(..\)\(..\)/\4\3\2\1/')"; } && \
+	    w=$$(le "$$(awk -F'\t' '$$2 == "ScreenWidth" { print $$4 }' "$$D/registry.txt")") && \
+	    h=$$(le "$$(awk -F'\t' '$$2 == "ScreenHeight" { print $$4 }' "$$D/registry.txt")") && \
+	    d=$$(sed -n 's/^\[d3d9\] device on .*: \([0-9]*x[0-9]*\) format.*/\1/p' "$(BUILD)/test-setup-2.log" | head -1) && \
+	    echo "test-setup: the registry has $${w}x$${h}, the device $$d" && \
+	    [ "$${w}x$${h}" = "$$d" ] && [ "$$d" != 1000x700 ] || { echo "test-setup: the screen size of the main display was not set"; exit 1; }
+	@echo "test-setup: the first start set up the game code; the second start used it, set the screen size and skipped the damaged lines"
+test: test-setup
+.PHONY: test-setup

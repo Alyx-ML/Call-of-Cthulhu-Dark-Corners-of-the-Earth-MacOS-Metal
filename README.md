@@ -136,6 +136,7 @@ macOS does not give the brightness of the screen in nits. The app takes the peak
 - **Frame rate:** the game runs at 60 frames per second, also on a 120 Hz (ProMotion) display. The scripts of the game fail above 60 frames per second. The app presents each frame at an equal interval.
 - **Pause in the background:** when you switch to a different app, the game stops and the sound stops. The game continues when you go back.
 - **Game controllers:** controllers that macOS and SDL3 support work.
+- **Screen size:** at each start, the game uses the size of the main display. If you use a different display, quit the game and start it again.
 
 ## Troubleshooting
 
@@ -215,7 +216,7 @@ The SHA-256 values of the archives are:
    make test
    ```
 
-   `make test` translates each Direct3D 9 shader of the game and compiles the result with Metal. Then it compares the output of the two translators of the game code (C and Python). The output must be the same.
+   `make test` translates each Direct3D 9 shader of the game and compiles the result with Metal. Then it compares the output of the two translators of the game code (C and Python). The output must be the same. Then it starts the app two times, headless and muted, with a new empty home folder in `build/test-home.*`. The first start must set up the game code from the game folder. The second start must use that game code, set the screen size of the main display and skip damaged lines in `registry.txt` and `Enhancements.cfg`. `make clean` deletes the `build` folder with the test folders.
 
 ## Credits
 
